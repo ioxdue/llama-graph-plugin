@@ -1,0 +1,27 @@
+# Large assets, models, and adapters
+models/
+adapters/
+*.gguf
+
+# External git worktrees and reference clones
+wt-*/
+looped-qwen4-ref/
+dory2-ref/
+
+# Build outputs, SDK exports, and staged runtime binaries
+staging-*/
+sdk/
+plugins/**/build/
+plugins/**/build-*/
+*.dll
+*.exe
+*.lib
+*.so
+*.cat
+*.pdb
+
+# Generated logs and benchmark runs
+reports/
+__pycache__/
+*.pyc
+*.log
