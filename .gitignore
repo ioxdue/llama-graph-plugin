@@ -2,6 +2,7 @@
 models/
 adapters/
 *.gguf
+*.bin
 
 # External git worktrees and reference clones
 wt-*/
@@ -22,6 +23,7 @@ plugins/**/build-*/
 
 # Generated logs and benchmark runs
 reports/
+experiments/**/*.json
 __pycache__/
 *.pyc
 *.log
