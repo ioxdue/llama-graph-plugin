@@ -1,0 +1,82 @@
+# Drop-in locale per llama-swap --config-dir "%LOCALAPPDATA%\Hexagon\models.d"
+# Runtime custom: %USERPROFILE%\llama-cpp\llama-bin-plugin-arm64 (base 223a76a + patch 0001/0002, zero modifiche ggml/)
+# Zero path assoluti hardcodati: usa esclusivamente ${env.USERPROFILE}
+# Validato su HTP0 a k=2: Q4_0-bf16-prot-imat ctx=65536 last_loop (59.4K tok, 3/3 needle, -768 MiB KV)
+
+models:
+  # Profilo primario HTP0: Dory 2.0 4B Q4_0-bf16-prot-imat (64K, last_loop: 3915 MiB HTP0 tot, 4.54 GB WS a 59.4K)
+  # Nota: temp=1.0/top_p=0.95 ottimale per ragionamento; per tool calling multiplo preferire temp=0.0-0.2 dal client
+  "Dory2.0-4B-k2":
+    aliases:
+      - "hexagon/Dory2.0-4B-k2"
+      - "Dory2.0-4B-Q4_0-prot-imat-k2"
+    ttl: 600
+    env:
+      - 'ADSP_LIBRARY_PATH=${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64'
+      - "GGML_HEXAGON_OPBATCH=512"
+      - "GGML_HEXAGON_VTCM_SIZE=8M"
+    cmd: |
+      "${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64\llama-server.exe"
+      --host 127.0.0.1 --port ${PORT}
+      --jinja --slots --metrics -np 1 -lm none -fit off
+      --device HTP0 -ngl 999 -fa on -ctk f16 -ctv f16
+      -t 4 -tb 4 -Cr 6-9 -Crb 6-9 --cpu-strict 1 --cpu-strict-batch 1 --poll 0
+      --ctx-size 65536 --batch-size 2048 --ubatch-size 512 --cache-ram 1024 --cache-prompt
+      --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0.0 --repeat-penalty 1.0
+      -m "${env.USERPROFILE}\.cache\llama-custom\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_0-bf16-prot-imat.gguf"
+      --alias "Dory2.0-4B-k2"
+      --override-kv "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:last_loop"
+
+  # Profilo opzionale per_loop (32K): utile per confronti diretti con KV non condivisa tra loop (1152 MiB KV)
+  "Dory2.0-4B-k2-perloop":
+    aliases:
+      - "hexagon/Dory2.0-4B-k2-perloop"
+    ttl: 600
+    env:
+      - 'ADSP_LIBRARY_PATH=${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64'
+      - "GGML_HEXAGON_OPBATCH=512"
+      - "GGML_HEXAGON_VTCM_SIZE=8M"
+    cmd: |
+      "${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64\llama-server.exe"
+      --host 127.0.0.1 --port ${PORT}
+      --jinja --slots --metrics -np 1 -lm none -fit off
+      --device HTP0 -ngl 999 -fa on -ctk f16 -ctv f16
+      -t 4 -tb 4 -Cr 6-9 -Crb 6-9 --cpu-strict 1 --cpu-strict-batch 1 --poll 0
+      --ctx-size 32768 --batch-size 2048 --ubatch-size 512 --cache-ram 1024 --cache-prompt
+      --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0.0 --repeat-penalty 1.0
+      -m "${env.USERPROFILE}\.cache\llama-custom\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_0-bf16-prot-imat.gguf"
+      --alias "Dory2.0-4B-k2-perloop"
+      --override-kv "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:per_loop"
+
+  # Profilo di riferimento qualitativo: Dory 2.0 4B Q4_K_M (32K per_loop, KLD 0.01272 vs BF16)
+  "Dory2.0-4B-Q4_K_M-k2":
+    aliases:
+      - "hexagon/Dory2.0-4B-Q4_K_M-k2"
+    ttl: 600
+    env:
+      - 'ADSP_LIBRARY_PATH=${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64'
+      - "GGML_HEXAGON_OPBATCH=512"
+      - "GGML_HEXAGON_VTCM_SIZE=8M"
+    cmd: |
+      "${env.USERPROFILE}\llama-cpp\llama-bin-plugin-arm64\llama-server.exe"
+      --host 127.0.0.1 --port ${PORT}
+      --jinja --slots --metrics -np 1 -lm none -fit off
+      --device HTP0 -ngl 999 -fa on -ctk f16 -ctv f16
+      -t 4 -tb 4 -Cr 6-9 -Crb 6-9 --cpu-strict 1 --cpu-strict-batch 1 --poll 0
+      --ctx-size 32768 --batch-size 2048 --ubatch-size 512 --cache-ram 1024 --cache-prompt
+      --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0.0 --repeat-penalty 1.0
+      -m "${env.USERPROFILE}\.cache\llama-custom\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf"
+      --alias "Dory2.0-4B-Q4_K_M-k2"
+      --override-kv "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:per_loop"
+
+# nota: llama-swap v282 vieta di ridefinire lo stesso nome gruppo "snapdragon-exclusive" in --config-dir;
+# un gruppo dedicato con swap:true + exclusive:true garantisce mutua esclusione con "snapdragon-exclusive"
+# lasciando attivo "cpu-helpers" (persistent: true in Hexagon/llama-swap.yaml).
+groups:
+  "experimental-npu":
+    swap: true
+    exclusive: true
+    members:
+      - "Dory2.0-4B-k2"
+      - "Dory2.0-4B-k2-perloop"
+      - "Dory2.0-4B-Q4_K_M-k2"

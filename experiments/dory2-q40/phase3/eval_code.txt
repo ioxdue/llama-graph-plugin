@@ -1,0 +1,697 @@
+#include "models.h"
+#include "llama-memory-recurrent.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
+    ml.get_key(LLM_KV_RECURRENT_LAYER_COUNT, n_recurrent);
+    ml.get_key(LLM_KV_OUTPUT_LAYER_COUNT, n_output);
+    ml.get_key(LLM_KV_NUM_LOOPS, n_loops);
+    ml.get_key(LLM_KV_LAYER_PATTERN, pattern);
+    ml.get_key(LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE, n_cond);
+    ml.get_key(LLM_KV_LOOP_CONDITIONING_MAX_LOOPS, max_loops);
+    ml.get_key(LLM_KV_LOOP_ADAPTER_RANK, adapter_rank);
+    ml.get_key(LLM_KV_LOOP_INPUT_MIXING, input_mixing);
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
+    ml.get_key(LLM_KV_SSM_INNER_SIZE, hparams.ssm_d_inner);
+    ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
+    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group);
+    ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_n_householder);
+    std::string cache_mode;
+    ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, cache_mode);
+    if (cache_mode != "per_loop" && cache_mode != "last_loop") {
+        throw std::runtime_error("Dory 2.0 recurrent_kv_cache_mode must be per_loop or last_loop");
+    }
+
+    const uint64_t n_physical = uint64_t(n_input) + n_recurrent + n_output;
+    const uint64_t n_virtual = uint64_t(n_input) + uint64_t(n_recurrent)*n_loops + n_output;
+    if (!n_recurrent || !n_loops || !max_loops || n_virtual > LLAMA_MAX_LAYERS ||
+            n_physical != hparams.n_layer_all || pattern.size() != n_physical ||
+            pattern.find_first_not_of("M*-") != std::string::npos ||
+            !n_cond || n_cond % 2 || n_cond > hparams.n_embd || adapter_rank > hparams.n_embd) {
+        throw std::runtime_error("invalid Dory 2.0 recurrence metadata");
+    }
+    const uint32_t nh = hparams.n_head(0);
+    const uint32_t nk = hparams.n_head_kv(0);
+    const uint32_t nf = hparams.n_ff(0);
+    const uint32_t hv = hparams.ssm_dt_rank;
+    const uint32_t hk = hparams.ssm_n_group;
+    const uint32_t sk = hparams.ssm_d_state;
+    const uint32_t inner = hparams.ssm_d_inner;
+    const uint32_t m = hparams.ssm_n_householder;
+    if (!nh || !nk || nh % nk || !nf || !hparams.n_embd_head_k() ||
+            hparams.n_embd_head_k() != hparams.n_embd_head_v() || !hv || !hk || hv % hk ||
+            !inner || inner % hv || !sk || !m || m > 16 || hparams.ssm_d_conv < 2 ||
+            !(hparams.f_norm_rms_eps > 0 && std::isfinite(hparams.f_norm_rms_eps))) {
+        throw std::runtime_error("invalid Dory 2.0 attention dimensions");
+    }
+    const uint64_t conv_dim = uint64_t(m)*inner + uint64_t(m + 1)*hk*sk;
+    const uint64_t sd = std::max<uint64_t>(sk, inner / hv);
+    if (conv_dim > std::numeric_limits<uint32_t>::max() / (hparams.ssm_d_conv - 1) ||
+            sd*sd*hv > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("Dory 2.0 recurrent state dimensions overflow");
+    }
+
+    physical.clear();
+    cache_layer.clear();
+    for (uint32_t i = 0; i < n_input; ++i) {
+        physical.push_back(i);
+    }
+    for (uint32_t k = 0; k < n_loops; ++k) {
+        for (uint32_t i = 0; i < n_recurrent; ++i) {
+            physical.push_back(n_input + i);
+        }
+    }
+    for (uint32_t i = 0; i < n_output; ++i) {
+        physical.push_back(n_input + n_recurrent + i);
+    }
+    hparams.n_layer_all = (uint32_t) n_virtual;
+    for (uint32_t il = 0; il < n_virtual; ++il) {
+        const uint32_t p = physical[il];
+        const char kind = pattern[p];
+        const bool recurrent_attn = kind == '*' && p >= n_input && p < n_input + n_recurrent;
+        // Only attention KV is shared across loops; GDP and convolution states remain per-loop.
+        cache_layer.push_back(recurrent_attn && cache_mode == "last_loop" ? p : il);
+        hparams.n_head_arr[il] = nh;
+        hparams.n_head_kv_arr[il] = kind == '*' ? nk : 0;
+        hparams.n_ff_arr[il] = kind == '-' ? nf : 0;
+        hparams.is_recr_impl[il] = kind == 'M';
+    }
+    type = LLM_TYPE_4B;
+}
+
+llama_model::memory_layers llama_model_dory2::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+    res.attn = [this](uint32_t il) {
+        if (il < cache_layer.size() && cache_layer[il] != il) {
+            return false;
+        }
+        return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
+    };
+    res.recr = [this](uint32_t il) {
+        return hparams.is_recr(il) && hparams.n_ff(il) == 0;
+    };
+    return res;
+}
+
+void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (!output) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    const auto load_linear = [&](linear & l, llm_tensor role, int64_t in, int64_t out, int p = -1) {
+        l.weight = create_tensor(tn(role, "weight", p), {in, out}, 0);
+        l.bias = create_tensor(tn(role, "bias", p), {out}, 0);
+    };
+    load_linear(cond_up, LLM_TENSOR_LOOP_COND_UP, 2*n_cond, n_cond);
+    load_linear(cond_down, LLM_TENSOR_LOOP_COND_DOWN, n_cond, n_cond);
+    load_linear(entry_gamma, LLM_TENSOR_LOOP_ENTRY_GAMMA, n_cond, n_embd);
+    load_linear(entry_beta, LLM_TENSOR_LOOP_ENTRY_BETA, n_cond, n_embd);
+    load_linear(exit_gate, LLM_TENSOR_LOOP_EXIT_GATE, n_cond, n_embd);
+    if (input_mixing) {
+        load_linear(input_mix, LLM_TENSOR_LOOP_INPUT_MIX, n_cond, n_embd);
+    }
+    load_linear(state_update, LLM_TENSOR_STATE_UPDATE, n_embd, n_embd);
+    entry_norm = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM, "weight"), {n_embd}, 0);
+    state_alpha = create_tensor(tn(LLM_TENSOR_STATE_ALPHA, "weight"), {n_embd}, 0);
+
+    const int64_t hv = hparams.ssm_dt_rank;
+    const int64_t key_dim = int64_t(hparams.ssm_n_group)*hparams.ssm_d_state;
+    const int64_t value_dim = hparams.ssm_d_inner;
+    const int64_t m = hparams.ssm_n_householder;
+    const int64_t conv_dim = m*value_dim + (m + 1)*key_dim;
+    cond.resize(n_layer);
+    std::vector<int> first(pattern.size(), -1);
+    for (int il = 0; il < n_layer; ++il) {
+        const int p = physical[il];
+        if (first[p] >= 0) {
+            layers[il] = layers[first[p]];
+            cond[il] = cond[first[p]];
+            continue;
+        }
+        first[p] = il;
+        auto & l = layers[il];
+        auto & c = cond[il];
+        l.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", p), {n_embd}, 0);
+        if (p >= (int) n_input) {
+            load_linear(c.gamma, LLM_TENSOR_LOOP_GAMMA, n_cond, n_embd, p);
+            load_linear(c.beta, LLM_TENSOR_LOOP_BETA, n_cond, n_embd, p);
+            load_linear(c.gate, LLM_TENSOR_LOOP_GATE, n_cond, n_embd, p);
+            if (adapter_rank) {
+                load_linear(c.adapter_gate, LLM_TENSOR_LOOP_ADAPTER_GATE, n_cond, adapter_rank, p);
+                c.adapter_up = create_tensor(tn(LLM_TENSOR_LOOP_ADAPTER_UP, "weight", p), {adapter_rank, n_embd}, 0);
+                c.adapter_down = create_tensor(tn(LLM_TENSOR_LOOP_ADAPTER_DOWN, "weight", p), {n_embd, adapter_rank}, 0);
+            }
+        }
+        if (pattern[p] == '-') {
+            l.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", p), {n_embd, hparams.n_ff(il)}, 0);
+            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", p), {hparams.n_ff(il), n_embd}, 0);
+        } else if (pattern[p] == '*') {
+            create_tensor_qkv(l, p, n_embd, n_head*n_embd_head_k, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+            l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", p), {n_head*n_embd_head_k, n_embd}, 0);
+        } else {
+            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", p), {n_embd, key_dim}, 0);
+            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", p), {n_embd, m*key_dim}, 0);
+            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", p), {n_embd, m*value_dim}, 0);
+            l.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", p), {n_embd, value_dim}, 0);
+            l.ssm_alpha = create_tensor(tn(LLM_TENSOR_SSM_ALPHA, "weight", p), {n_embd, hv}, 0);
+            l.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", p), {n_embd, m*hv}, 0);
+            l.ssm_a = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, p), {hv}, 0);
+            l.ssm_dt = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", p), {hv}, 0);
+            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", p), {hparams.ssm_d_conv, conv_dim}, 0);
+            l.ssm_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", p), {value_dim}, 0);
+            l.ssm_out = create_tensor(tn(LLM_TENSOR_SSM_OUT, "weight", p), {value_dim, n_embd}, 0);
+        }
+    }
+}
+
+std::unique_ptr<llm_graph_context> llama_model_dory2::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(*this, params);
+}
+
+ggml_tensor * llama_model_dory2::graph::build_linear(const linear & layer, ggml_tensor * cur) {
+    return ggml_add(ctx0, build_lora_mm(layer.weight, cur), layer.bias);
+}
+
+ggml_tensor * llama_model_dory2::graph::build_condition(float progress, float budget) {
+    const int half = model.n_cond / 2;
+    auto * freq = ggml_exp(ctx0, ggml_scale(ctx0, ggml_arange(ctx0, 0, half, 1), -logf(100.0f)/half));
+    const auto embed = [&](float value) {
+        auto * args = ggml_scale(ctx0, freq, 100.0f*value);
+        return ggml_concat(ctx0, ggml_cos(ctx0, args), ggml_sin(ctx0, args), 0);
+    };
+    auto * cur = ggml_concat(ctx0, embed(progress), embed(budget), 0);
+    cur = build_linear(model.cond_up, cur);
+    return build_linear(model.cond_down, ggml_silu(ctx0, cur));
+}
+
+llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph_params & params) :
+    llm_build_delta_net_base(params), model(model) {
+    auto * cur = build_inp_embd(model.tok_embd);
+    auto * out_ids = build_inp_out_ids();
+    auto * inp = build_inp_mem_hybrid();
+    const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
+    std::vector<ggml_tensor *> conditions;
+    for (uint32_t k = 0; k < model.n_loops; ++k) {
+        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
+    }
+    auto * alpha = ggml_softplus(ctx0, model.state_alpha);
+    int il = 0;
+    for (uint32_t i = 0; i < model.n_input; ++i) {
+        cur = build_layer(inp, cur, nullptr, il++);
+    }
+    auto * input_h = cur;
+    auto * state = cur;
+    for (uint32_t k = 0; k < model.n_loops; ++k) {
+        auto * c = conditions[k];
+        auto * loop_input = ggml_add(ctx0, state, input_h);
+        cur = loop_input;
+        if (k > 0) {
+            auto * scale = ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
+            cur = build_norm(cur, model.entry_norm, nullptr, LLM_NORM_RMS, il);
+            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(model.entry_beta, c));
+            if (model.input_mixing) {
+                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, build_linear(model.input_mix, c)));
+            }
+        }
+        for (uint32_t i = 0; i < model.n_recurrent; ++i) {
+            cur = build_layer(inp, cur, c, il++);
+        }
+        auto * beta = ggml_mul(ctx0, ggml_sigmoid(ctx0, build_linear(model.state_update, loop_input)), alpha);
+        auto * new_state = ggml_add(ctx0, state, ggml_mul(ctx0, beta, ggml_sub(ctx0, cur, state)));
+        auto * gate = ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
+        state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
+    }
+    cur = state;
+    for (uint32_t i = 0; i < model.n_output; ++i) {
+        cur = build_layer(inp, cur, conditions.back(), il++);
+    }
+    if (out_ids) {
+        cur = ggml_get_rows(ctx0, cur, out_ids);
+    }
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    res->t_embd = cur;
+    cb(cur, "result_norm", -1);
+    res->t_logits = build_lora_mm(model.output, cur);
+    cb(res->t_logits, "result_output", -1);
+}
+
+ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il) {
+    const auto & l = model.layers[il];
+    const auto & c = model.cond[il];
+    auto * residual = cur;
+    cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * gate = nullptr;
+    if (condition) {
+        auto * scale = ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
+        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(c.beta, condition));
+        gate = ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
+        if (c.adapter_down) {
+            auto * adapter = build_lora_mm(c.adapter_down, cur);
+            adapter = ggml_mul(ctx0, adapter, build_linear(c.adapter_gate, condition));
+            cur = ggml_add(ctx0, cur, build_lora_mm(c.adapter_up, adapter));
+        }
+    }
+    switch (model.pattern[model.physical[il]]) {
+        case '-':
+            cur = build_lora_mm(l.ffn_down, ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur))));
+            break;
+        case '*': {
+            auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
+            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf((float) hparams.n_embd_head_k()), (int) model.cache_layer[il]);
+        } break;
+        case 'M':
+            cur = build_gdp(inp->get_recr(), cur, il);
+            break;
+    }
+    if (gate) {
+        cur = ggml_mul(ctx0, cur, gate);
+    }
+    cur = ggml_add(ctx0, residual, cur);
+    cb(cur, "l_out", il);
+    return cur;
+}
+
+ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il) {
+    const auto & l = model.layers[il];
+    const int64_t sk = hparams.ssm_d_state;
+    const int64_t hk = hparams.ssm_n_group;
+    const int64_t hv = hparams.ssm_dt_rank;
+    const int64_t sv = hparams.ssm_d_inner / hv;
+    const int64_t m = hparams.ssm_n_householder;
+    const int64_t nt = ubatch.n_seq_tokens;
+    const int64_t ns = ubatch.n_seqs;
+    const int64_t kd = sk*hk;
+    const int64_t vd = sv*hv;
+    const int64_t cd = m*vd + (m + 1)*kd;
+    const int64_t sd = std::max(sk, sv);
+    GGML_ASSERT(ubatch.equal_seqs() && nt*ns == n_tokens);
+
+    auto * q = build_lora_mm(l.wq, cur);
+    auto * k = build_lora_mm(l.wk, cur);
+    auto * v = build_lora_mm(l.wv, cur);
+    auto * z = build_lora_mm(l.wqkv_gate, cur);
+    auto * mixed = ggml_concat(ctx0, ggml_concat(ctx0, v, k, 0), q, 0);
+    mixed = ggml_reshape_3d(ctx0, mixed, cd, nt, ns);
+    auto * conv_all = inp->mctx->get_r_l(il);
+    auto * state_all = inp->mctx->get_s_l(il);
+    auto * conv = build_conv_state(inp, conv_all, mixed, hparams.ssm_d_conv, cd, il);
+    conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+
+    const auto section = [&](int64_t dim, int64_t count, int64_t offset) {
+        return ggml_cont(ctx0, ggml_view_4d(ctx0, conv, dim, count, nt, ns,
+                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv)));
+    };
+    v = ggml_reshape_4d(ctx0, section(vd, m, 0), sv, hv, m*nt, ns);
+    k = ggml_reshape_4d(ctx0, section(kd, m, m*vd), sk, hk, m*nt, ns);
+    q = ggml_reshape_4d(ctx0, section(kd, 1, m*(vd + kd)), sk, hk, nt, ns);
+    k = build_gdn_l2_norm(ctx0, k, 1e-6f);
+    q = build_gdn_l2_norm(ctx0, q, 1e-6f);
+    q = ggml_reshape_4d(ctx0, q, kd, 1, nt, ns);
+    q = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, q, kd, m, nt, ns), sk, hk, m*nt, ns);
+    const auto repeat_heads = [&](ggml_tensor * x) {
+        x = ggml_reshape_4d(ctx0, x, sk, 1, hk, m*nt*ns);
+        return ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, x, sk, hv/hk, hk, m*nt*ns), sk, hv, m*nt, ns);
+    };
+    q = repeat_heads(q);
+    k = repeat_heads(k);
+
+    auto * a = ggml_add(ctx0, build_lora_mm(l.ssm_alpha, cur), l.ssm_dt);
+    auto * g = ggml_mul(ctx0, ggml_softplus(ctx0, a), l.ssm_a);
+    g = ggml_reshape_4d(ctx0, g, hv, 1, nt, ns);
+    g = ggml_reshape_4d(ctx0, ggml_pad(ctx0, g, 0, m - 1, 0, 0), 1, hv, m*nt, ns);
+    auto * b = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, cur)), 1, hv, m*nt, ns);
+
+    // Zero-pad rectangular GDN (e.g. S_k=64, S_v=32) to square [sd, sd] so ggml 223a76a and HTP0
+    // execute HTP_OP_GATED_DELTA_NET verbatim with zero ggml/ changes.
+    // Because scale = 1/sqrt(S_k) in nemotron-academia and 1/sqrt(S_v_padded) = 1/sqrt(sd) here,
+    // when S_k >= S_v (sd == S_k) the output slice [0..S_v) is mathematically identical.
+    if (sv < sd) {
+        v = ggml_pad(ctx0, v, sd - sv, 0, 0, 0);
+    } else if (sk < sd) {
+        q = ggml_pad(ctx0, q, sd - sk, 0, 0, 0);
+        k = ggml_pad(ctx0, k, sd - sk, 0, 0, 0);
+    }
+    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, state_all, hparams.n_embd_s(), ns), sd, sd, hv, ns);
+    auto result = build_delta_net(q, k, v, g, b, state);
+    auto * out = result.first;
+    state = result.second;
+    if (sv < sd) {
+        out = ggml_view_4d(ctx0, out, sv, hv, m*nt, ns, out->nb[1], out->nb[2], out->nb[3], 0);
+    } else if (sk < sd) {
+        out = ggml_scale(ctx0, out, sqrtf((float) sd / (float) sk));
+    }
+    out = ggml_view_4d(ctx0, out, sv, hv, nt, ns, out->nb[1], m*out->nb[2], out->nb[3], (m - 1)*out->nb[2]);
+    const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
+    auto * dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), ns, state_all->nb[1], offset);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
+    out = ggml_cont_2d(ctx0, out, vd, n_tokens);
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
+    out = ggml_reshape_3d(ctx0, out, vd/hk, hk, n_tokens);
+    out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);
+    out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, vd, n_tokens), l.ssm_norm);
+    return build_lora_mm(l.ssm_out, out);
+}
+
+
+import ctypes
+import ctypes.wintypes as wt
+from datetime import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+# Reuse prompts, rails, calibration, and helpers from bench_agentic_energy.py
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_agentic_energy as bae
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DST = os.environ.get("LLAMA_STAGING_DIR", os.path.join(ROOT, "staging-unified"))
+MODEL = os.environ.get("DORY2_MODEL", os.path.join(ROOT, "models", "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf"))
+REPORTS = os.path.join(ROOT, "reports")
+COMMIT = "223a76a1f31bb95728a96ea5278a11c5f469a9c3"
+PORT = 18122
+
+
+def run_dory_config(cfg, idle_w, on_progress=None):
+    label = cfg["label"]
+    env = os.environ.copy()
+    env["ADSP_LIBRARY_PATH"] = DST
+    if cfg.get("htp_env"):
+        env["GGML_HEXAGON_OPBATCH"] = "512"
+        env["GGML_HEXAGON_VTCM_SIZE"] = "8M"
+    log_p = os.path.join(REPORTS, f"dory2_t4_{label}.log")
+    cmd = [
+        os.path.join(DST, "llama-server.exe"),
+        "-m", MODEL,
+        "--port", str(PORT),
+        "--host", "127.0.0.1",
+        "-c", str(bae.CTX_SIZE),
+        "-np", "1",
+        "-lv", "3",
+    ] + cfg["args"]
+    print(f"\n=== Running {label}: {' '.join(cfg['args'])} ===", flush=True)
+    log_f = open(log_p, "w", encoding="utf-8", errors="replace")
+    load_e0 = bae.read_energy_raw()
+    t_load0 = time.time()
+    proc = subprocess.Popen(cmd, cwd=DST, env=env, stdout=log_f, stderr=subprocess.STDOUT)
+    peak_gb = 0.0
+    stop_poll = threading.Event()
+
+    def poll_mem():
+        nonlocal peak_gb
+        while not stop_poll.is_set():
+            v = bae.get_peak_ws_gb(proc.pid)
+            if v > peak_gb:
+                peak_gb = v
+            time.sleep(0.5)
+
+    t_mem = threading.Thread(target=poll_mem, daemon=True)
+    t_mem.start()
+    out_cfg = {
+        "label": label,
+        "cmd": " ".join(cmd),
+        "backend_profile": cfg["backend_profile"],
+        "num_loops": cfg["num_loops"],
+        "ok": False,
+        "error": None,
+        "load_wall_s": 0.0,
+        "load_energy": {},
+        "thermal_start_c": {},
+        "thermal_end_c": {},
+        "prompts": {},
+    }
+    try:
+        if not bae.wait_health(PORT, timeout_s=180):
+            raise RuntimeError("Server did not become healthy within 180s")
+        out_cfg["load_wall_s"] = round(time.time() - t_load0, 2)
+        load_e1 = bae.read_energy_raw()
+        out_cfg["load_energy"] = bae.energy_delta(load_e0, load_e1, idle_w)
+        out_cfg["thermal_start_c"] = bae.read_thermal_c()
+        time.sleep(1.5)
+
+        for pinfo in bae.PROMPTS:
+            pname = pinfo["id"]
+            ptxt = pinfo["prompt"]
+            e0 = bae.read_energy_raw()
+            t0 = time.time()
+            body = json.dumps({
+                "messages": [{"role": "user", "content": ptxt}],
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "seed": bae.SEED,
+                "max_tokens": bae.MAX_TOKENS,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=600) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+            wall = time.time() - t0
+            e1 = bae.read_energy_raw()
+            ed = bae.energy_delta(e0, e1, idle_w)
+
+            msg = resp["choices"][0]["message"]
+            rc = msg.get("reasoning_content") or ""
+            ct = msg.get("content") or ""
+            timings = resp.get("timings", {})
+            finish_reason = resp["choices"][0].get("finish_reason")
+            think_toks = bae.count_tokens(PORT, rc)
+            content_toks = bae.count_tokens(PORT, ct)
+            gen_toks = timings.get("predicted_n", 0)
+            qual = bae.check_output_quality(ct, pinfo["checks"])
+
+            soc_j = ed.get("SOC", {}).get("energy_j", 0.0)
+            sys_j = ed.get("SYSTEM", {}).get("energy_j", 0.0)
+            psu_j = ed.get("PSU_USB", {}).get("energy_j", 0.0)
+            cpu_j = ed.get("CPU_TOTAL", {}).get("energy_j", 0.0)
+            gpu_j = ed.get("GPU", {}).get("energy_j", 0.0)
+            npu_j = ed.get("NPU", {}).get("energy_j", 0.0)
+
+            out_cfg["prompts"][pname] = {
+                "category": pinfo["category"],
+                "prompt_eval_tps": round(timings.get("prompt_per_second", 0.0), 2),
+                "generation_tps": round(timings.get("predicted_per_second", 0.0), 2),
+                "prompt_tokens": timings.get("prompt_n", 0),
+                "completion_tokens": gen_toks,
+                "thinking_tokens_count": think_toks,
+                "content_tokens_count": content_toks,
+                "total_wall_time_sec": round(wall, 2),
+                "finish_reason": finish_reason,
+                "completed_within_budget": finish_reason == "stop",
+                "quality_check": qual,
+                "energy": ed,
+                "tokens_per_joule_soc": round(gen_toks / soc_j, 3) if soc_j > 0 else 0.0,
+                "tokens_per_joule_sys": round(gen_toks / sys_j, 3) if sys_j > 0 else 0.0,
+                "tokens_per_joule_psu": round(gen_toks / psu_j, 3) if psu_j > 0 else 0.0,
+                "reasoning_preview": rc[:240],
+                "content": ct,
+            }
+            print(
+                f"  [{pname}] {finish_reason} pp={timings.get('prompt_per_second', 0):.1f} "
+                f"tg={timings.get('predicted_per_second', 0):.2f} think={think_toks} cont={content_toks} "
+                f"gen={gen_toks} wall={wall:.2f}s | SOC={soc_j:.1f}J ({ed['SOC']['avg_power_w']:.1f}W) "
+                f"SYS={sys_j:.1f}J ({ed['SYSTEM']['avg_power_w']:.1f}W) "
+                f"CPU={cpu_j:.1f}J GPU={gpu_j:.1f}J NPU={npu_j:.1f}J | pass={qual['passed']}",
+                flush=True,
+            )
+            if on_progress:
+                out_cfg["peak_ram_gb"] = round(peak_gb, 2)
+                on_progress(out_cfg)
+        out_cfg["thermal_end_c"] = bae.read_thermal_c()
+        out_cfg["ok"] = True
+    except Exception as e:
+        out_cfg["error"] = str(e)
+        print(f"  ERROR: {e}", flush=True)
+    finally:
+        stop_poll.set()
+        t_mem.join(timeout=2)
+        v_end = bae.get_peak_ws_gb(proc.pid)
+        if v_end > peak_gb:
+            peak_gb = v_end
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except Exception:
+            proc.kill()
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                pass
+        log_f.close()
+        time.sleep(3.0)
+
+    out_cfg["peak_ram_gb"] = round(peak_gb, 2)
+    reallocs = []
+    errors = []
+    if os.path.exists(log_p):
+        with open(log_p, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                ll = line.lower()
+                if "graph reallocs" in ll:
+                    reallocs.append(line.strip())
+                if any(k in ll for k in ["dspqueue", "remap", "fastrpc", "mmap failed"]):
+                    errors.append(line.strip())
+    out_cfg["graph_realloc_lines"] = reallocs
+    out_cfg["htp_warnings"] = errors[:20]
+    return out_cfg
+
+
+def write_md(data, path):
+    idle = data["idle_baseline"]["avg_power_w"]
+    lines = [
+        "# Snapdragon X2 Elite Extreme — Dory 2.0 4B (`Q4_K_M`) Agentic Energy Benchmark (`max_tokens=2048`)",
+        "",
+        f"- **Date**: {data['date']}",
+        f"- **Host Commit**: `{data['commit']}` (`wt-dory2`, `0` changes in `ggml/`, square-padded GDN `64×32 -> 64×64`)",
+        f"- **Model**: `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf` (`ctx={data['ctx_size']}`, `max_tokens={data['max_tokens']}`, `temp=1.0`, `top_p=0.95`, `seed={data['seed']}`, `per_loop` KV)",
+        f"- **HTP Env**: `GGML_HEXAGON_OPBATCH=512`, `GGML_HEXAGON_VTCM_SIZE=8M`, `-t 4 -tb 4 --poll 0` (cuts CPU from `21.0 W` to `9.2 W` and boosts `k=1` from `24.1` to `33.5 t/s`)",
+        f"- **Idle Baseline**: `SOC={idle.get('SOC', 0):.2f} W`, `SYSTEM={idle.get('SYSTEM', 0):.2f} W`, `CPU={idle.get('CPU_TOTAL', 0):.2f} W`, `GPU={idle.get('GPU', 0):.2f} W`, `NPU={idle.get('NPU', 0):.2f} W`, `MEM={idle.get('MEMORY', 0):.2f} W`",
+        "",
+        "## Aggregate Summary (5 Agentic Tasks)",
+        "",
+        "| Config | Backend | k | Done | Qual | Avg PP | Avg TG | Tot Think | Tot Cont | Tot Gen | Wall (s) | Avg SOC (W) | Avg SYS (W) | Tot SOC (J) | Tot SYS (J) | J/tok SOC | J/tok SYS | Peak RAM (GB) |",
+        "| --- | --- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in data["runs"]:
+        s = r.get("summary")
+        if not s:
+            lines.append(f"| {r['label']} | {r['backend_profile']} | {r['num_loops']} | FAIL | - | - | - | - | - | - | - | - | - | - | - | - | - | {r.get('peak_ram_gb', 0):.2f} |")
+            continue
+        gen = max(s["total_gen_tokens"], 1)
+        lines.append(
+            f"| {r['label']} | {r['backend_profile']} | {r['num_loops']} | "
+            f"{s['tasks_stopped']}/{s['tasks_total']} | {s['tasks_quality_pass']}/{s['tasks_total']} | "
+            f"{s['avg_pp_tps']:.1f} | {s['avg_tg_tps']:.2f} | "
+            f"{s['total_think_tokens']} | {s['total_content_tokens']} | {s['total_gen_tokens']} | {s['total_wall_s']:.1f} | "
+            f"{s['avg_power_w']['SOC']:.2f} | {s['avg_power_w']['SYSTEM']:.2f} | "
+            f"{s['total_energy_j']['SOC']:.1f} | {s['total_energy_j']['SYSTEM']:.1f} | "
+            f"{s['total_energy_j']['SOC']/gen:.3f} | {s['total_energy_j']['SYSTEM']/gen:.3f} | "
+            f"{s['peak_ram_gb']:.2f} |"
+        )
+    lines += [
+        "",
+        "## Per-Rail Average Power (W) & Total Energy (J)",
+        "",
+        "| Config | CPU_TOT (W/J) | GPU (W/J) | NPU (W/J) | MEMORY (W/J) | INFRA (W/J) | SOC (W/J) | SYSTEM (W/J) | Wh (5 tasks, SYS) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in data["runs"]:
+        s = r.get("summary")
+        if not s:
+            continue
+        pw, ej = s["avg_power_w"], s["total_energy_j"]
+        lines.append(
+            f"| {r['label']} | {pw['CPU_TOTAL']:.2f}/{ej['CPU_TOTAL']:.0f} | "
+            f"{pw['GPU']:.2f}/{ej['GPU']:.0f} | {pw['NPU']:.2f}/{ej['NPU']:.0f} | "
+            f"{pw['MEMORY']:.2f}/{ej['MEMORY']:.0f} | {pw['INFRA']:.2f}/{ej['INFRA']:.0f} | "
+            f"{pw['SOC']:.2f}/{ej['SOC']:.0f} | {pw['SYSTEM']:.2f}/{ej['SYSTEM']:.0f} | "
+            f"{s['wh_per_5_tasks_sys']:.4f} |"
+        )
+    lines += [
+        "",
+        "## Per-Task Breakdown",
+        "",
+        "| Config | Task | Finish | Qual | PP | TG | Think | Cont | Gen | Wall (s) | SOC (J) | SYS (J) | NPU (J) | Avg SYS (W) |",
+        "| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in data["runs"]:
+        for pn, pm in r.get("prompts", {}).items():
+            ed = pm["energy"]
+            lines.append(
+                f"| {r['label']} | {pn} | {pm['finish_reason']} | {'OK' if pm['quality_check']['passed'] else 'FAIL'} | "
+                f"{pm['prompt_eval_tps']:.1f} | {pm['generation_tps']:.2f} | {pm['thinking_tokens_count']} | "
+                f"{pm['content_tokens_count']} | {pm['completion_tokens']} | {pm['total_wall_time_sec']:.2f} | "
+                f"{ed['SOC']['energy_j']:.1f} | {ed['SYSTEM']['energy_j']:.1f} | {ed['NPU']['energy_j']:.1f} | "
+                f"{ed['SYSTEM']['avg_power_w']:.2f} |"
+            )
+    lines += ["", "## Load Time, Reallocs & HTP Warnings", ""]
+    for r in data["runs"]:
+        le = r.get("load_energy", {})
+        lines.append(
+            f"- **{r['label']}**: load=`{r.get('load_wall_s', 0):.1f}s` / `{le.get('SYSTEM', {}).get('energy_j', 0):.1f} J` (SYS), "
+            f"realloc_lines={len(r.get('graph_realloc_lines', []))}, htp_warnings={len(r.get('htp_warnings', []))}"
+        )
+        if r.get("graph_realloc_lines"):
+            lines.append(f"  - last: `{r['graph_realloc_lines'][-1]}`")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def main():
+    htp_base = ["-dev", "HTP0", "-ngl", "999", "-fa", "on", "-ctk", "f16", "-ctv", "f16", "-t", "4", "-tb", "4", "--poll", "0"]
+    cpu_base = ["-dev", "none", "-ngl", "0"]
+    configs = [
+        {"label": "dory2_k1_htp", "backend_profile": "HTP0 (-t 4 --poll 0)", "num_loops": 1, "htp_env": True, "args": htp_base + ["--override-kv", "dory2.num_loops=int:1"]},
+        {"label": "dory2_k2_htp", "backend_profile": "HTP0 (-t 4 --poll 0)", "num_loops": 2, "htp_env": True, "args": htp_base + ["--override-kv", "dory2.num_loops=int:2"]},
+        {"label": "dory2_k3_htp", "backend_profile": "HTP0 (-t 4 --poll 0)", "num_loops": 3, "htp_env": True, "args": htp_base + ["--override-kv", "dory2.num_loops=int:3"]},
+        {"label": "dory2_k4_htp", "backend_profile": "HTP0 (-t 4 --poll 0)", "num_loops": 4, "htp_env": True, "args": htp_base + ["--override-kv", "dory2.num_loops=int:4"]},
+        {"label": "dory2_k1_cpu", "backend_profile": "CPU", "num_loops": 1, "htp_env": False, "args": cpu_base + ["--override-kv", "dory2.num_loops=int:1"]},
+        {"label": "dory2_k4_cpu", "backend_profile": "CPU", "num_loops": 4, "htp_env": False, "args": cpu_base + ["--override-kv", "dory2.num_loops=int:4"]},
+    ]
+    json_p = os.path.join(REPORTS, "dory2_agentic_2048_energy_t4.json")
+    md_p = os.path.join(REPORTS, "dory2_agentic_2048_energy_t4.md")
+
+    wanted = {a for a in sys.argv[1:] if not a.startswith("--")}
+    if wanted:
+        configs = [c for c in configs if c["label"] in wanted]
+
+    idle_baseline = bae.measure_idle_baseline(8.0)
+    idle_w = idle_baseline["avg_power_w"]
+
+    def save_snapshot(runs_list):
+        data = {
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "commit": COMMIT,
+            "model": MODEL,
+            "ctx_size": bae.CTX_SIZE,
+            "max_tokens": bae.MAX_TOKENS,
+            "seed": bae.SEED,
+            "idle_baseline": idle_baseline,
+            "runs": runs_list,
+        }
+        with open(json_p, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        write_md(data, md_p)
+
+    all_runs = []
+    for c in configs:
+        def _prog(partial):
+            save_snapshot(all_runs + [partial])
+        r = run_dory_config(c, idle_w, on_progress=_prog)
+        r["summary"] = bae.summarize_config(r)
+        all_runs.append(r)
+        if r["summary"]:
+            s = r["summary"]
+            print(
+                f"  >> SUMMARY {c['label']}: done={s['tasks_stopped']}/{s['tasks_total']} "
+                f"qual={s['tasks_quality_pass']}/{s['tasks_total']} tg={s['avg_tg_tps']:.2f} "
+                f"think={s['total_think_tokens']} gen={s['total_gen_tokens']} wall={s['total_wall_s']:.1f}s "
+                f"SOC={s['total_energy_j']['SOC']:.1f}J SYS={s['total_energy_j']['SYSTEM']:.1f}J avgSYS={s['avg_power_w']['SYSTEM']:.1f}W",
+                flush=True,
+            )
+        save_snapshot(all_runs)
+        time.sleep(2.0)
+
+    print(f"\nDONE! Saved {json_p} and {md_p}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

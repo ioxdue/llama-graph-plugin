@@ -27,3 +27,6 @@ experiments/**/*.json
 __pycache__/
 *.pyc
 *.log
+
+# Downloaded third-party calibration bundle (reproducible via HF SHA-256 in report)
+experiments/dory2-q40/phase3/jpluethe_imatrix/

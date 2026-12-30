@@ -1,0 +1,94 @@
+Problem 1: Solve the system of linear equations using Gaussian elimination.
+2x + 3y - z = 5
+4x + y + 2z = 6
+-2x + 5y + 3z = 4
+Step 1: Subtract 2 times row 1 from row 2: (4-4)x + (1-6)y + (2+2)z = 6-10, giving -5y + 4z = -4.
+Step 2: Add row 1 to row 3: (-2+2)x + (5+3)y + (3-1)z = 4+5, giving 8y + 2z = 9.
+Step 3: Eliminate z using row 2 minus 2 times row 3: -5y - 16y = -4 - 18, so -21y = -22, yielding y = 22/21.
+Step 4: Substitute y into 8y + 2z = 9: 2z = 9 - 176/21 = (189 - 176)/21 = 13/21, so z = 13/42.
+Step 5: Substitute y and z into row 1: 2x = 5 - 66/21 + 13/42 = (210 - 132 + 13)/42 = 91/42 = 13/6, so x = 13/12.
+Verification: 2(13/12) + 3(22/21) - 13/42 = 91/42 + 132/42 - 13/42 = 210/42 = 5. Correct.
+
+Theorem (Eigenvalues of Real Symmetric Matrices): Every eigenvalue of a real symmetric matrix A = A^T is real, and eigenvectors corresponding to distinct eigenvalues are orthogonal.
+Proof: Let A v = lambda v with nonzero complex vector v. Taking the conjugate transpose v* A v = lambda v* v. Since A is real symmetric, (v* A v)* = v* A^T v = v* A v, so v* A v is real. Because v* v = ||v||^2 > 0 is real, lambda = (v* A v) / ||v||^2 must be real. For distinct eigenvalues lambda_1 != lambda_2 with eigenvectors v_1, v_2: lambda_1 (v_1^T v_2) = (A v_1)^T v_2 = v_1^T A^T v_2 = v_1^T A v_2 = lambda_2 (v_1^T v_2). Therefore (lambda_1 - lambda_2)(v_1^T v_2) = 0, implying v_1^T v_2 = 0.
+
+Problem 2 (Calculus — Integration by Parts): Evaluate the definite integral I = integral_0^pi x^2 cos(x) dx.
+Let u = x^2, dv = cos(x) dx, so du = 2x dx, v = sin(x).
+Then I = [x^2 sin(x)]_0^pi - 2 integral_0^pi x sin(x) dx.
+The boundary term vanishes since sin(0) = sin(pi) = 0.
+Apply integration by parts again with u = x, dv = sin(x) dx, du = dx, v = -cos(x):
+integral_0^pi x sin(x) dx = [-x cos(x)]_0^pi + integral_0^pi cos(x) dx = (-pi(-1) - 0) + [sin(x)]_0^pi = pi.
+Hence I = -2 pi.
+
+Problem 3 (Multivariable Optimization): Find the minimum distance from the point P = (2, -1, 3) to the plane x - 2y + 2z = 7.
+The unit normal vector to the plane is n = (1, -2, 2) / sqrt(1^2 + (-2)^2 + 2^2) = (1, -2, 2) / 3.
+The signed distance from P to the plane ax + by + cz + d = 0 (here d = -7) is (1*2 + (-2)*(-1) + 2*3 - 7) / 3 = (2 + 2 + 6 - 7) / 3 = 3 / 3 = 1.
+The closest point on the plane is Q = P - 1 * n = (2 - 1/3, -1 + 2/3, 3 - 2/3) = (5/3, -1/3, 7/3).
+Check plane equation: 5/3 - 2(-1/3) + 2(7/3) = (5 + 2 + 14)/3 = 21/3 = 7. Distance ||P - Q|| = 1.
+
+Problem 4 (Probability — Bayes' Theorem): A diagnostic test has sensitivity P(+|D) = 0.96 and specificity P(-|~D) = 0.98. Suppose disease prevalence is P(D) = 0.005. Compute the positive predictive value P(D|+).
+P(+) = P(+|D) P(D) + P(+|~D) P(~D) = 0.96 * 0.005 + 0.02 * 0.995 = 0.0048 + 0.0199 = 0.0247.
+Therefore P(D|+) = 0.0048 / 0.0247 = 48 / 247 ≈ 0.19433 (19.43%).
+Even with high sensitivity and specificity, low base rate prevalence produces roughly four false positives for every true positive.
+
+Problem 5 (Number Theory — Chinese Remainder Theorem): Find the smallest positive integer n such that:
+n ≡ 2 (mod 3)
+n ≡ 3 (mod 5)
+n ≡ 2 (mod 7)
+Notice n ≡ 2 (mod 3) and n ≡ 2 (mod 7) with gcd(3, 7) = 1 combine into n ≡ 2 (mod 21).
+Write n = 21k + 2. Substitute into the second congruence: 21k + 2 ≡ 3 (mod 5).
+Since 21 ≡ 1 (mod 5), we get k + 2 ≡ 3 (mod 5), so k ≡ 1 (mod 5).
+Taking k = 1 yields n = 21(1) + 2 = 23.
+Check: 23 = 7*3 + 2, 23 = 4*5 + 3, 23 = 3*7 + 2. The general solution is n ≡ 23 (mod 105).
+
+Problem 6 (Combinatorics — Generating Functions & Derangements): A derangement D_n is a permutation of n elements with no fixed points.
+Using inclusion-exclusion, D_n = n! sum_{k=0}^n (-1)^k / k!.
+Let us verify small values: D_0 = 1, D_1 = 0, D_2 = 1, D_3 = 2, D_4 = 9, D_5 = 44.
+The recurrence D_n = (n - 1)(D_{n-1} + D_{n-2}) holds because element 1 can move to any of n - 1 positions j; either j moves back to 1 (leaving D_{n-2} derangements of the rest), or j does not move to 1 (equivalent to D_{n-1} derangements).
+As n grows, D_n / n! converges rapidly to 1/e ≈ 0.36787944. For n = 6, D_6 = 5(44 + 9) = 265, and 265 / 720 ≈ 0.368056.
+
+Problem 7 (Linear Recurrence & Closed Form): Consider a_0 = 2, a_1 = 5, and a_n = 5 a_{n-1} - 6 a_{n-2} for n >= 2.
+Characteristic polynomial: r^2 - 5r + 6 = (r - 2)(r - 3) = 0, roots r_1 = 2, r_2 = 3.
+General solution: a_n = A * 2^n + B * 3^n.
+Initial conditions: A + B = 2 and 2A + 3B = 5. Subtracting twice the first from the second gives B = 1, hence A = 1.
+Closed form: a_n = 2^n + 3^n. Check n = 2: 5(5) - 6(2) = 13 = 4 + 9. Check n = 3: 5(13) - 6(5) = 35 = 8 + 27.
+
+Problem 8 (Differential Equations): Solve dy/dx + 2y = e^{-x} with y(0) = 3.
+The integrating factor is mu(x) = exp(integral 2 dx) = e^{2x}.
+Multiplying through gives d/dx (e^{2x} y) = e^{x}.
+Integrating both sides yields e^{2x} y = e^{x} + C, so y(x) = e^{-x} + C e^{-2x}.
+Applying y(0) = 3 gives 1 + C = 3, so C = 2.
+Solution: y(x) = e^{-x} + 2 e^{-2x}. Check: y' + 2y = (-e^{-x} - 4e^{-2x}) + (2e^{-x} + 4e^{-2x}) = e^{-x}.
+
+Problem 9 (Matrix Trace, Determinant, and Rank-One Updates): Let u, v in R^n and consider M = I + u v^T.
+By the matrix determinant lemma, det(I + u v^T) = 1 + v^T u.
+When 1 + v^T u != 0, the Sherman-Morrison formula gives M^{-1} = I - (u v^T) / (1 + v^T u).
+Check multiplication: (I + u v^T)(I - u v^T / (1 + v^T u)) = I + u v^T - u v^T / (1 + v^T u) - u (v^T u) v^T / (1 + v^T u) = I + u v^T (1 - (1 + v^T u)/(1 + v^T u)) = I.
+In recurrent neural state updates such as Householder-parameterized Gated DeltaProduct layers, low-rank updates S_t = alpha_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T exploit the exact identity k_t^T k_t = 1 after L2 normalization, making each rank-one transition stable with eigenvalues in [-1, 1] when 0 <= beta_t <= 2.
+
+Problem 10 (Spectral Norm & Lipschitz Constant): If f(x) = W_2 sigma(W_1 x + b_1) + b_2 where sigma is SiLU or ReLU with Lipschitz constant L_sigma, then ||f(x) - f(y)||_2 <= ||W_2||_2 * L_sigma * ||W_1||_2 * ||x - y||_2.
+For ReLU, L_sigma = 1. For squared ReLU, the function is not globally Lipschitz, so residual normalization (RMSNorm) before the projection keeps activations bounded across recurrent loops.
+
+Problem 11 (Complex Analysis — Residues): Evaluate the real integral J = integral_{-inf}^{inf} dx / (x^2 + 1)^2.
+Consider f(z) = 1 / (z^2 + 1)^2 = 1 / ((z - i)^2 (z + i)^2). Inside the upper half-plane contour, f has a double pole at z = i.
+Res(f, i) = lim_{z -> i} d/dz [1 / (z + i)^2] = lim_{z -> i} [-2 / (z + i)^3] = -2 / (2i)^3 = -2 / (-8i) = 1 / (4i) = -i / 4.
+By the Residue Theorem, J = 2 pi i * (-i / 4) = pi / 2.
+Sanity check via trigonometric substitution x = tan(theta): dx = sec^2(theta) dtheta, (x^2+1)^2 = sec^4(theta), so J = integral_{-pi/2}^{pi/2} cos^2(theta) dtheta = pi / 2.
+
+Problem 12 (Variance & Quantization Noise): Suppose weight w is quantized uniformly with step size Delta = range / (2^b - 1). Under the high-rate approximation, rounding error e is uniform on [-Delta/2, Delta/2] with E[e] = 0 and Var(e) = Delta^2 / 12.
+For a dot product y = sum_{i=1}^d w_i x_i with symmetric Q4_0 group scaling over block size g = 32, the maximum magnitude in a block sets Delta = max|w_j| / 7. Thus a single outlier weight increases rounding variance quadratically for all 31 remaining entries in the block.
+If activations x_i are independent with variance sigma_x^2, the output error variance scales as d * sigma_x^2 * Delta^2 / 12. Switching a sensitive gating projection from 4-bit (15 levels) to 8-bit (255 levels) shrinks Delta by a factor of 17 and reduces quantization error variance by a factor of 289.
+
+Problem 13 (Information Theory — KL Divergence): For discrete distributions P (reference) and Q (approximation) over vocabulary V, the forward KL divergence is D_KL(P || Q) = sum_{v in V} P(v) ln(P(v) / Q(v)) >= 0, with equality iff P = Q almost everywhere (Gibbs' inequality).
+Using Taylor expansion of ln(P / Q) around Q = P with Q(v) = P(v)(1 + delta_v) and sum_v P(v) delta_v = 0:
+D_KL(P || Q) = -sum_v P(v) ln(1 + delta_v) ≈ (1/2) sum_v P(v) delta_v^2 = (1/2) sum_v (Q(v) - P(v))^2 / P(v), connecting small KL divergence directly to second-order Fisher information curvature.
+
+Problem 14 (Relative Velocity & Clock Arithmetic): A train departs Station A at 07:40 at 75 km/h. Another train departs Station A at 08:20 at 105 km/h on a parallel track.
+Head start duration = 40 minutes = 2/3 hour.
+Head start distance = 75 * (2/3) = 50 km.
+Relative closing speed = 105 - 75 = 30 km/h.
+Time to catch up after 08:20 = 50 / 30 = 5/3 hour = 1 hour 40 minutes.
+Catch-up clock time = 08:20 + 01:40 = 10:00.
+Distance from Station A = 105 * (5/3) = 175 km. Check: first train travels for 2 hours 20 minutes = 7/3 hour, 75 * (7/3) = 175 km.
+
+Problem 15 (Graph Theory — Shortest Paths): In a directed graph with non-negative edge weights, Dijkstra's algorithm maintains a priority queue of tentative distances d[u]. Each relaxation step updates d[v] = min(d[v], d[u] + w(u, v)). Because all edge weights are non-negative, when vertex u is popped with minimal d[u], no unvisited path can later yield a strictly shorter distance to u. Using a binary heap, the running time is O((V + E) log V); with a Fibonacci heap, amortized complexity drops to O(E + V log V).
